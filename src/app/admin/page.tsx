@@ -51,6 +51,8 @@ export default function Admin() {
   if (editor.type === 'sessions') data.intake_open = fd.has('intake_open');
   for (const field of ['edition','position']) if (field in data) data[field] = Number(data[field]);
   for (const field of ['speaker','starts_at','event_date']) if (data[field] === '') data[field] = null;
+  const problem = scheduleProblem(editor, data, events, sessions);
+  if (problem) { setNotice({message:problem,error:true}); return; }
   if (data.starts_at) data.starts_at = new Date(`${data.starts_at}+01:00`).toISOString();
   if (editor.type === 'sessions' && data.published && !data.starts_at) { setNotice({message:'Add a confirmed session date before publishing.',error:true}); return; }
   if (editor.type === 'sessions' && data.intake_open && !data.published) { setNotice({message:'Publish this session before opening questions.',error:true}); return; }
@@ -99,5 +101,31 @@ function EditorFields({editor,events}: {editor:Editor;events:QuestionEvent[]}) {
  <div className="qh-setting-row"><div><strong>Publish {isSession ? 'session' : 'event'}</strong><p>{isSession ? 'Requires a confirmed date and a published event.' : 'Make this event discoverable to attendees.'}</p></div><label className="qh-switch"><input name="published" type="checkbox" defaultChecked={record.published} aria-label={`Publish ${isSession ? 'session' : 'event'}`}/><span/></label></div>
  {isSession && <div className="qh-setting-row"><div><strong>Accept questions</strong><p>Attendees can submit when both event and session are published.</p></div><label className="qh-switch"><input name="intake_open" type="checkbox" defaultChecked={session?.intake_open} aria-label="Accept questions"/><span/></label></div>}
  </>;
+}
+// Lagos is UTC+1 all year (no daylight saving), matching the database's 'Africa/Lagos' date checks.
+const watDate = (iso: string) => new Date(new Date(iso).getTime() + 3600000).toISOString().slice(0, 10);
+const longDate = (day: string) => new Date(`${day}T12:00:00Z`).toLocaleDateString('en-NG', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+/** Mirrors the validate_question_schedule / validate_question_event_date triggers so admins get a clear reason before saving. */
+function scheduleProblem(editor: Editor, data: Record<string, unknown>, events: QuestionEvent[], sessions: QuestionSession[]): string | null {
+ if (editor.type === 'sessions') {
+  if (!data.published || typeof data.starts_at !== 'string') return null; // missing date is handled separately
+  const day = data.starts_at.slice(0, 10); // datetime-local value, already in WAT
+  const event = events.find(e => e.id === data.event_id);
+  if (!event) return null;
+  if (event.kind === 'main') {
+   if (!event.event_date) return `${event.title} has no event date yet. Edit ${event.title}, set its event date, then publish this session.`;
+   if (day !== event.event_date) return `${event.title} sessions must be on the event date (${longDate(event.event_date)}). Change this session’s date, or update the event date first.`;
+  } else {
+   const clash = sessions.find(s => s.event_id === event.id && s.id !== editor.record.id && s.published && s.starts_at && watDate(s.starts_at) === day);
+   if (clash) return `“${clash.title}” is already published on ${longDate(day)}. ${event.title} sessions must be on different dates.`;
+  }
+  return null;
+ }
+ const id = editor.record.id;
+ if (!id || data.kind !== 'main') return null;
+ const newDate = typeof data.event_date === 'string' ? data.event_date : null;
+ const off = sessions.filter(s => s.event_id === id && s.published && s.starts_at && (!newDate || watDate(s.starts_at) !== newDate));
+ if (off.length) return `Unpublish ${off.length === 1 ? `“${off[0].title}”` : `${off.length} published sessions`} before ${newDate ? 'moving the event date' : 'removing the event date'}. Main Event sessions must stay on the event date.`;
+ return null;
 }
 function AdminEmpty({title,text}: {title:string;text:string}) { return <div className="qh-empty"><span className="qh-empty__icon"><MessageCircle size={28}/></span><h3>{title}</h3><p>{text}</p></div>; }
