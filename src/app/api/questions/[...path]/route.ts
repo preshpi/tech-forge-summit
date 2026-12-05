@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { cookies } from 'next/headers';
 import { createHmac } from 'node:crypto';
-import { adminToken, config, database } from '@/lib/questions/server';
+import { adminToken, config, database, DatabaseError } from '@/lib/questions/server';
 import { questionClientIdentity } from '@/lib/questions/ingress';
 const uuid = /^[0-9a-f-]{36}$/i;
 const tables = { events: 'question_events', sessions: 'question_sessions', questions: 'audience_questions' } as const;
@@ -27,11 +27,12 @@ export async function GET(req: NextRequest, context: { params: Promise<{ path: s
 export async function POST(req: NextRequest, context: { params: Promise<{ path: string[] }> }) {
  const origin = req.headers.get('origin');
  if (!origin || origin !== req.nextUrl.origin) return reply({ error: 'Invalid origin' }, 403);
+ const { path } = await context.params;
  try {
-  const { path } = await context.params;
   const raw = await req.text();
   if (Buffer.byteLength(raw) > 12000) return reply({ error: 'Request too large' }, 413);
-  const b = JSON.parse(raw);
+  let b;
+  try { b = JSON.parse(raw); } catch { return reply({ error: 'Request body is not valid JSON.' }, 400); }
   if (path[0] === 'login') {
    if (typeof b.email !== 'string' || typeof b.password !== 'string') return reply({ error: 'Email and password required' }, 400);
    const { url, key } = config();
@@ -62,5 +63,15 @@ export async function POST(req: NextRequest, context: { params: Promise<{ path: 
   if (id && !uuid.test(id)) return reply({ error: 'Invalid ID' }, 400);
   if (!id && resource === 'questions') return reply({ error: 'Not allowed' }, 403);
   return reply(await database(`${tables[resource]}${id ? `?id=eq.${id}` : ''}`, token, id ? 'PATCH' : 'POST', body));
- } catch (e) { return reply({ error: e instanceof Error && e.message === 'Unauthorized' ? 'Admin sign-in required.' : 'Request failed. Check fields and configuration.' }, e instanceof Error && e.message === 'Unauthorized' ? 401 : 400); }
+ } catch (e) {
+  if (e instanceof Error && e.message === 'Unauthorized') return reply({ error: 'Admin sign-in required.' }, 401);
+  // Only signed-in admins see raw database messages (constraint, trigger and RLS errors); public routes stay generic.
+  if (e instanceof DatabaseError && path[0] === 'admin') {
+   console.error('[questions] admin write failed:', e.status, e.message);
+   return reply({ error: e.message }, e.status >= 400 && e.status < 500 ? e.status : 502);
+  }
+  console.error('[questions] POST failed:', path.join('/'), e);
+  if (e instanceof Error && e.message === 'Questions are not configured yet.') return reply({ error: e.message }, 503);
+  return reply({ error: 'Request failed. Check fields and configuration.' }, 400);
+ }
 }
